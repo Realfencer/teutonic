@@ -15,7 +15,7 @@ WEIGHT_DECAY="${WEIGHT_DECAY:-0.01}"
 LORA_R="${LORA_R:-32}"
 LORA_ALPHA="${LORA_ALPHA:-64}"
 LORA_DROPOUT="${LORA_DROPOUT:-0.05}"
-LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,o_proj,gate,up,down,w_down_proj,w_up_proj}"
+LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,o_proj,g_proj,gk_proj.0,gk_proj.1,in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj,gate_proj,up_proj,down_proj}"
 LORA_INIT="${LORA_INIT:-${INIT_LORA_WEIGHTS:-olora}}"
 LORA_ADAPTER_TYPE="${LORA_ADAPTER_TYPE:-lora}"
 LORA_USE_ADALORA="${LORA_USE_ADALORA:-${USE_ADALORA:-0}}"
@@ -24,7 +24,7 @@ LORA_USE_LOHA="${LORA_USE_LOHA:-${USE_LOHA:-0}}"
 LORA_USE_LOKR="${LORA_USE_LOKR:-${LORA_USE_KOKR:-${USE_LOKR:-${USE_KOKR:-0}}}}"
 LORA_USE_QLORA="${LORA_USE_QLORA:-${USE_QLORA:-0}}"
 QLORA_QUANT_TYPE="${QLORA_QUANT_TYPE:-nf4}"
-LORA_USE_UNSLOTH="${LORA_USE_UNSLOTH:-${USE_UNSLOTH:-1}}"
+LORA_USE_UNSLOTH="${LORA_USE_UNSLOTH:-${USE_UNSLOTH:-0}}"
 UNSLOTH_GRADIENT_CHECKPOINTING="${UNSLOTH_GRADIENT_CHECKPOINTING:-unsloth}"
 UNSLOTH_RANDOM_STATE="${UNSLOTH_RANDOM_STATE:-3407}"
 LORA_USE_DELTA_LORA="${LORA_USE_DELTA_LORA:-${USE_DELTA_LORA:-0}}"
@@ -66,6 +66,11 @@ SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-2}"
 TRAIN_DATA="${TRAIN_DATA:-${WORK_DIR}/curriculum/train.jsonl}"
 VAL_DATA="${VAL_DATA:-${WORK_DIR}/curriculum/val.jsonl}"
 METADATA_OUT="${METADATA_OUT:-${WORK_DIR}/adapter.json}"
+
+if [[ ("${LORA_USE_DORA}" == "1" || "${LORA_USE_DORA}" == "true") && ("${LORA_USE_UNSLOTH}" == "1" || "${LORA_USE_UNSLOTH}" == "true") ]]; then
+  echo "DoRA is not supported by this trainer's Unsloth backend. Set LORA_USE_UNSLOTH=0 or LORA_USE_DORA=0." >&2
+  exit 2
+fi
 
 cmd=(
   "${PYTHON_BIN}" scripts/mining/step4_train_lora.py

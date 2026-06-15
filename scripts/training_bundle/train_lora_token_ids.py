@@ -18,7 +18,7 @@ from transformers import (
     Trainer,
     TrainingArguments,
 )
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 from peft.optimizers import create_loraplus_optimizer
 
 
@@ -451,16 +451,15 @@ def main():
     add_model_dir_to_pythonpath(args.base_model)
     patch_transformers_masking_utils()
 
-    # Quasar module names: attn uses q_proj/k_proj/v_proj/o_proj
-    # like Qwen3, but FFN paths split into the dense SwiGLU (ffn.gate / ffn.up
-    # / ffn.down) and BigMac MoE (shared_experts.{i}.{gate,up,down},
-    # w_down_proj, w_up_proj). LoRA on `experts_w12` / `experts_w3` is not
-    # supported — they are nn.Parameter blocks, not Linear layers. Override
-    # via --lora-target-modules if you want a custom set.
+    # Quasar has dense SwiGLU MLPs on every layer, GatedDeltaNet projections on
+    # linear-attention layers, and GLA projections on the full-attention layers.
+    # Keep this list to Linear modules only; parameters, norms, and depthwise
+    # conv kernels are intentionally excluded for stable PEFT DoRA/QLoRA.
     target_modules = args.lora_target_modules.split(",") if args.lora_target_modules else [
         "q_proj", "k_proj", "v_proj", "o_proj",
-        "gate", "up", "down",
-        "w_down_proj", "w_up_proj",
+        "g_proj", "gk_proj.0", "gk_proj.1",
+        "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj",
+        "gate_proj", "up_proj", "down_proj",
     ]
     if args.use_unsloth:
         model, tokenizer = _build_unsloth_model(args, target_modules)
@@ -481,6 +480,8 @@ def main():
                 bnb_4bit_use_double_quant=True,
             )
         model = AutoModelForCausalLM.from_pretrained(args.base_model, **model_kwargs)
+        if args.use_qlora:
+            model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
         peft_cfg = _build_peft_config(args, target_modules)
         model = get_peft_model(model, peft_cfg)
     model.config.use_cache = False

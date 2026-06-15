@@ -12,7 +12,7 @@ USER_DEVICE="${DEVICE:-}"
 # shellcheck disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-N_SCORE="${N_SCORE:-10000}"
+N_SCORE="${N_SCORE:-50000}"
 SHARD_START="${SHARD_START:-0}"
 RANDOM_SHARDS="${RANDOM_SHARDS:-1}"
 MIN_FREE_GB="${MIN_FREE_GB:-5}"

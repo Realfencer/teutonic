@@ -5,6 +5,7 @@ huggingface_hub>=0.26
 hippius-hub
 safetensors>=0.4
 accelerate>=1.0
+bitsandbytes>=0.43
 numpy>=1.26
 causal-conv1d
 git+https://github.com/SILX-LABS/quasar-flash-linear-attention.git

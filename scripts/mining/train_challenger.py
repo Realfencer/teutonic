@@ -94,7 +94,7 @@ log = logging.getLogger("train_challenger")
 SEQ_LEN = 2048
 EVAL_ALPHA = 0.001
 EVAL_DELTA = 0.0025  # validator's effect floor in nats/token; see eval/torch_runner.py
-LM_HEAD_CHUNK = 256
+LM_HEAD_CHUNK = int(os.environ.get("LM_HEAD_CHUNK", "32"))
 DASHBOARD_URL = os.environ.get(
     "TEUTONIC_DASHBOARD_URL",
     "https://us-east-1.hippius.com/teutonic-sn3/dashboard.json",

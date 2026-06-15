@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from hippius_hub import snapshot_download
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from train_challenger import (
     allocate_weighted_counts,
@@ -566,6 +566,7 @@ def paired_eval_datasets(
     batch_size: int = 8,
     n_bootstrap: int = 10000,
     alpha: float = EVAL_ALPHA,
+    sequential_models: bool = False,
 ) -> dict:
     """Run one paired bootstrap over samples drawn from multiple datasets."""
     delta = EVAL_DELTA
@@ -573,6 +574,17 @@ def paired_eval_datasets(
     add_model_dir_to_pythonpath(king_dir)
     add_model_dir_to_pythonpath(chall_dir)
     patch_transformers_masking_utils()
+    if sequential_models:
+        return _paired_eval_datasets_sequential(
+            king_dir,
+            chall_dir,
+            eval_sets,
+            device,
+            batch_size,
+            n_bootstrap,
+            alpha,
+            delta,
+        )
     log.info("paired_eval_datasets: loading king %s on %s", king_dir, device)
     king = AutoModelForCausalLM.from_pretrained(
         king_dir, torch_dtype=torch.bfloat16, device_map={"": device},
@@ -683,6 +695,143 @@ def paired_eval_datasets(
              mu_hat, lcb, accepted)
     del king, chall
     torch.cuda.empty_cache()
+    return res
+
+
+def _config_vocab_size(model_dir: str) -> int:
+    cfg = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+    return int(getattr(cfg, "vocab_size"))
+
+
+def _load_eval_model(model_dir: str, device: str):
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir, torch_dtype=torch.bfloat16, device_map={"": device},
+        use_safetensors=True, trust_remote_code=True,
+    )
+    model.eval()
+    return model
+
+
+def _compute_eval_losses(
+    model,
+    prepared_sets: list[dict],
+    device: str,
+    batch_size: int,
+    label: str,
+) -> tuple[list[float], dict[str, list[float]]]:
+    flat_losses: list[float] = []
+    by_dataset: dict[str, list[float]] = {}
+    n_done = 0
+    requested_total = sum(len(eval_set["indices"]) for eval_set in prepared_sets)
+    t0 = time.time()
+    for eval_set in prepared_sets:
+        dataset = eval_set["dataset"]
+        shard = eval_set["shard"]
+        indices = eval_set["indices"]
+        ds_losses = by_dataset.setdefault(dataset, [])
+        for i in range(0, len(indices), batch_size):
+            batch_idx = indices[i:i + batch_size]
+            toks = [shard[j].tolist() for j in batch_idx]
+            losses = compute_per_seq_loss(model, toks, device)
+            flat_losses.extend(losses)
+            ds_losses.extend(losses)
+            n_done += len(losses)
+            if n_done and (n_done // batch_size) % 5 == 0:
+                log.info("%s sequential eval %d/%d | %.1fs", label, n_done, requested_total, time.time() - t0)
+    return flat_losses, by_dataset
+
+
+def _paired_eval_datasets_sequential(
+    king_dir: str,
+    chall_dir: str,
+    eval_sets: list[dict],
+    device: str,
+    batch_size: int,
+    n_bootstrap: int,
+    alpha: float,
+    delta: float,
+) -> dict:
+    """Evaluate king and challenger one at a time for 24 GB GPUs."""
+    vocab_size = min(_config_vocab_size(king_dir), _config_vocab_size(chall_dir))
+    prepared_sets = []
+    requested_total = 0
+    dropped_total = 0
+    for eval_set in eval_sets:
+        indices = list(eval_set["indices"])
+        requested_total += len(indices)
+        indices, dropped = filter_indices_by_vocab(eval_set["shard"], indices, vocab_size)
+        dropped_total += dropped
+        if dropped:
+            log.info(
+                "dropped %d/%d %s eval sequences outside vocab_size=%d",
+                dropped,
+                len(eval_set["indices"]),
+                eval_set["dataset"],
+                vocab_size,
+            )
+        prepared_sets.append({**eval_set, "indices": indices, "dropped": dropped})
+
+    log.info("paired_eval_datasets: sequential loading king %s on %s", king_dir, device)
+    king = _load_eval_model(king_dir, device)
+    king_losses, king_by_dataset = _compute_eval_losses(king, prepared_sets, device, batch_size, "king")
+    del king
+    torch.cuda.empty_cache()
+
+    log.info("paired_eval_datasets: sequential loading challenger %s on %s", chall_dir, device)
+    chall = _load_eval_model(chall_dir, device)
+    chall_losses, chall_by_dataset = _compute_eval_losses(chall, prepared_sets, device, batch_size, "challenger")
+    del chall
+    torch.cuda.empty_cache()
+
+    if len(king_losses) != len(chall_losses):
+        raise RuntimeError(f"sequential eval loss count mismatch: king={len(king_losses)} challenger={len(chall_losses)}")
+    if not king_losses:
+        raise ValueError(f"no eval sequences fit vocab_size={vocab_size}")
+
+    diffs_arr = np.asarray([k - c for k, c in zip(king_losses, chall_losses)], dtype=np.float64)
+    mu_hat = float(diffs_arr.mean())
+    boot = np.empty(n_bootstrap)
+    rng = np.random.default_rng(0xB007)
+    for b in range(n_bootstrap):
+        boot[b] = diffs_arr[rng.integers(0, len(diffs_arr), size=len(diffs_arr))].mean()
+    lcb = float(np.quantile(boot, alpha))
+    accepted = lcb > delta
+
+    per_dataset: dict[str, dict] = {}
+    for eval_set in prepared_sets:
+        dataset = eval_set["dataset"]
+        kl = king_by_dataset.get(dataset, [])
+        cl = chall_by_dataset.get(dataset, [])
+        ds_diffs = [k - c for k, c in zip(kl, cl)]
+        ds_n = len(ds_diffs)
+        per_dataset[dataset] = {
+            "n_eval": ds_n,
+            "n_eval_requested": len(eval_set["indices"]),
+            "n_eval_dropped_vocab": eval_set["dropped"],
+            "avg_king_loss": float(np.mean(kl)) if kl else None,
+            "avg_chall_loss": float(np.mean(cl)) if cl else None,
+            "mu_hat": float(np.mean(ds_diffs)) if ds_diffs else None,
+            "manifest_url": eval_set.get("manifest_url"),
+            "shard_key": eval_set.get("shard_key"),
+            "target_samples": eval_set.get("target_samples"),
+            "weight": eval_set.get("weight"),
+        }
+
+    res = {
+        "n_eval": len(king_losses),
+        "mu_hat": mu_hat,
+        "lcb": lcb,
+        "delta": delta,
+        "alpha": alpha,
+        "accepted": accepted,
+        "avg_king_loss": float(np.mean(king_losses)),
+        "avg_chall_loss": float(np.mean(chall_losses)),
+        "n_eval_requested": requested_total,
+        "n_eval_dropped_vocab": dropped_total,
+        "datasets": per_dataset,
+        "sequential_models": True,
+    }
+    log.info("paired_eval_datasets sequential: mu_hat=%.6f lcb=%.6f accepted=%s", mu_hat, lcb, accepted)
     return res
 
 

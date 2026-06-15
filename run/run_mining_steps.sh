@@ -53,7 +53,7 @@ WEIGHT_DECAY="${WEIGHT_DECAY:-0.01}"
 LORA_R="${LORA_R:-32}"
 LORA_ALPHA="${LORA_ALPHA:-64}"
 LORA_DROPOUT="${LORA_DROPOUT:-0.05}"
-LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-}"
+LORA_TARGET_MODULES="${LORA_TARGET_MODULES:-q_proj,k_proj,v_proj,o_proj,g_proj,gk_proj.0,gk_proj.1,in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj,gate_proj,up_proj,down_proj}"
 LORA_INIT="${LORA_INIT:-${INIT_LORA_WEIGHTS:-true}}"
 LORA_ADAPTER_TYPE="${LORA_ADAPTER_TYPE:-lora}"
 LORA_USE_ADALORA="${LORA_USE_ADALORA:-${USE_ADALORA:-0}}"
@@ -112,6 +112,7 @@ EVAL_SHARD_START="${EVAL_SHARD_START:-10}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 N_BOOTSTRAP="${N_BOOTSTRAP:-10000}"
 TRAIN_SUMMARY="${TRAIN_SUMMARY:-${WORK_DIR}/score_summary.json}"
+SEQUENTIAL_MODELS="${SEQUENTIAL_MODELS:-0}"
 
 KING_DIR="${KING_DIR:-${WORK_DIR}/king}"
 LORA_OUT_DIR="${LORA_OUT_DIR:-${WORK_DIR}/lora_out}"
@@ -129,9 +130,10 @@ Common environment variables:
   STEP2_IMPL=weighted|legacy
   N_SCORE=120000 TRAIN_PER_ITER=15000 VAL_SIZE=600 N_EVAL=2000
   N_GPUS=1 MICRO_BATCH=4 GRAD_ACCUM=4 LR=1e-5 EPOCHS=2.0 WARMUP_RATIO=0.03 WEIGHT_DECAY=0.01 LORA_DROPOUT=0.05 EVAL_STEPS=150
-  LORA_INIT=true LORA_USE_DORA=0 LORA_USE_RSLORA=0 LORA_USE_LORAPLUS=0 LORAPLUS_LR_RATIO=16
+  LORA_INIT=true LORA_TARGET_MODULES=q_proj,k_proj,v_proj,o_proj,g_proj,gk_proj.0,gk_proj.1,in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj,gate_proj,up_proj,down_proj
+  LORA_USE_DORA=0 LORA_USE_RSLORA=0 LORA_USE_LORAPLUS=0 LORAPLUS_LR_RATIO=16
   LORA_ADAPTER_TYPE=lora LORA_USE_QLORA=0 LORA_USE_UNSLOTH=0 LORA_USE_PISSA=0 LORA_USE_LOFTQ=0 LORA_USE_EVA=0
-  DEVICE=cuda:0 SEED=123
+  DEVICE=cuda:0 SEQUENTIAL_MODELS=0 SEED=123
 
 Examples:
   run/setup_finetune_env.sh
@@ -430,6 +432,7 @@ step5() {
   run_cmd "${PYTHON_BIN}" scripts/mining/step5_merge_lora.py \
     --work "${WORK_DIR}" \
     --king-dir "${KING_DIR}" \
+    --lora-out-dir "${LORA_OUT_DIR}" \
     --merged-dir "${MERGED_DIR}" \
     --max-shard-size "${MAX_SHARD_SIZE}"
 }
@@ -452,6 +455,9 @@ step6() {
   append_random_shards_arg cmd
   if [[ -n "${DATASETS_CONFIG:-}" ]]; then
     cmd+=(--datasets-config "${DATASETS_CONFIG}")
+  fi
+  if [[ "${SEQUENTIAL_MODELS}" == "1" || "${SEQUENTIAL_MODELS}" == "true" ]]; then
+    cmd+=(--sequential-models)
   fi
   run_cmd "${cmd[@]}"
 }

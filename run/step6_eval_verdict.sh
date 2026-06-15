@@ -10,6 +10,7 @@ EVAL_SHARD_START="${EVAL_SHARD_START:-0}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 N_BOOTSTRAP="${N_BOOTSTRAP:-10000}"
 TRAIN_SUMMARY="${TRAIN_SUMMARY:-${WORK_DIR}/score_summary.json}"
+SEQUENTIAL_MODELS="${SEQUENTIAL_MODELS:-0}"
 
 cmd=(
   "${PYTHON_BIN}" scripts/mining/step6_eval_verdict.py
@@ -28,6 +29,9 @@ cmd=(
 append_random_shards_arg cmd
 if [[ -n "${DATASETS_CONFIG:-}" ]]; then
   cmd+=(--datasets-config "${DATASETS_CONFIG}")
+fi
+if [[ "${SEQUENTIAL_MODELS}" == "1" || "${SEQUENTIAL_MODELS}" == "true" ]]; then
+  cmd+=(--sequential-models)
 fi
 
 run_cmd "${cmd[@]}"

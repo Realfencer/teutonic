@@ -31,6 +31,32 @@ run/step5_merge_lora.sh
 run/step6_eval_verdict.sh
 ```
 
+For DoRA fine-tuning, use the dedicated step-4 wrapper after steps 1-3 have
+created the king model and curriculum files:
+
+```bash
+run/step4_train_dora.sh
+```
+
+For the strongest local profile on a single 24 GB GPU, run:
+
+```bash
+run/run_best_dora_tuning.sh
+```
+
+That profile uses QDoRA (`LORA_USE_QLORA=1`, `LORA_USE_DORA=1`), 2048-token
+token-id training, the Quasar-specific Linear target modules, and sequential
+king/challenger evaluation so the paired eval fits on one RTX 3090.
+It also scores with `STEP2_PER_DEVICE_BATCH_SIZE=1` and `LM_HEAD_CHUNK=32` to
+avoid materializing large vocabulary logits on a 24 GB card.
+
+The same runner can do the full flow with DoRA enabled:
+
+```bash
+LORA_USE_DORA=1 LORA_USE_UNSLOTH=0 LORA_USE_RSLORA=1 LORA_USE_LORAPLUS=1 \
+  run/run_mining_steps.sh all
+```
+
 To compare any standalone fine-tuned model directory against the live current king:
 
 ```bash
@@ -95,6 +121,15 @@ SEQUENTIAL_SHARDS=1 SHARD_START=0 run/step2_score_samples.sh
 N_SCORE=60000 TRAIN_PER_ITER=16000 VAL_SIZE=1000 run/run_mining_steps.sh step2 step3
 N_GPUS=1 MICRO_BATCH=2 GRAD_ACCUM=2 LR=1e-5 EPOCHS=2 WARMUP_RATIO=0.03 EVAL_STEPS=150 run/run_mining_steps.sh step4
 N_EVAL=5000 BATCH_SIZE=4 run/run_mining_steps.sh step6
+```
+
+DoRA uses PEFT's regular LoRA backend via `LoraConfig(use_dora=True)`. Keep
+`LORA_USE_UNSLOTH=0` for DoRA in this repository; the Unsloth path is still useful
+for plain LoRA/QLoRA but does not support the DoRA options wired here. The default
+Quasar targets are:
+
+```text
+q_proj,k_proj,v_proj,o_proj,g_proj,gk_proj.0,gk_proj.1,in_proj_qkv,in_proj_z,in_proj_a,in_proj_b,out_proj,gate_proj,up_proj,down_proj
 ```
 
 `WARMUP_RATIO` defaults to `0.03`. `EVAL_STEPS` controls how often step 4 runs

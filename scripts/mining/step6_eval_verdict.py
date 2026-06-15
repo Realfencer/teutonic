@@ -204,6 +204,8 @@ def main() -> None:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--n-bootstrap", type=int, default=10000)
+    ap.add_argument("--sequential-models", action="store_true",
+                    help="Load/evaluate king and challenger one at a time for smaller GPUs")
     ap.add_argument("--verdict-out", default="",
                     help="Verdict JSON; defaults to <work>/verdict.json")
     args = ap.parse_args()
@@ -265,6 +267,7 @@ def main() -> None:
         args.device,
         batch_size=args.batch_size,
         n_bootstrap=args.n_bootstrap,
+        sequential_models=args.sequential_models,
     )
     final = {
         "king_repo": king_meta.get("king_repo"),
