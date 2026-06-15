@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+"""Teutonic mining harness — train a challenger that beats the current king.
+
+Runs on a multi-B200 box. Pipeline:
+  1. Discover current king from R2 dashboard (repo + revision).
+  2. Download king from HF (snapshot_download, pinned revision).
+  3. Pull a few dataset shards from Hippius (pretokenized .npy uint32, seq_len=2048).
+  4. Score sample sequences with the king (avg next-token loss).
+  5. Build a curriculum (general / hard / easy buckets, drop suspicious).
+  6. Train a LoRA adapter with torchrun multi-GPU on the chosen training mix.
+  7. Merge LoRA into the base weights -> standalone candidate dir.
+  8. Offline paired eval candidate vs king on a held-out shard slice
+     (mirrors validator's compute_paired_losses + bootstrap LCB > delta).
+  9. Emit a JSON verdict file. If accepted, optionally upload to HF.
+
+Designed to be re-run iteratively (--max-iters): if first attempt's mu_hat
+falls short, training is re-run with a different seed / more steps until
+the budget is spent.
+
+This script is meant to live on the GPU box (e.g. /root/teutonic-mining/)
+and be invoked there. It does NOT touch bittensor — that step is handled
+by submit_challenger.py on the templar host where the wallet lives.
+
+REQUIRED — coldkey prefix in --upload-repo (since 2026-04-29):
+  The validator rejects any HF repo whose name doesn't contain the first
+  8 ss58 chars of the miner's coldkey (case-insensitive substring, in
+  either the HF account or the model basename). This is an
+  anti-impersonation gate — only the legit coldkey owner can publish a
+  repo whose name embeds *their* coldkey. Imposters who lift somebody
+  else's URL end up advertising the victim's coldkey on chain.
+
+  This script doesn't have wallet access so it can't enforce locally —
+  the orchestrator (run_pipeline.sh) and the on-chain submitter
+  (submit_challenger.py) both check before they burn HF / TAO. Pass an
+  --upload-repo matching the active chain (chain.toml -> [chain].name)
+  with your coldkey prefix embedded, e.g.
+      myaccount/<chain.name>-5DhAqMpd-v3
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import dataclasses
+import hashlib
+import inspect
+import io
+import json
+import logging
+import math
+import os
+import random
+
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+
+import shutil
+import site
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from huggingface_hub import HfApi, snapshot_download
+from safetensors.torch import load_file
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+# Mining harness lives at scripts/mining/; bootstrap repo root onto sys.path
+# so the active arch (chain.toml -> [arch].module) registers with HF Auto*.
+# When deployed to the GPU box (run_pipeline.sh tar-pushes only this script),
+# the user must `pip install -e .` the teutonic repo there so chain_config /
+# archs are importable.
+_repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+import chain_config  # noqa: E402
+
+chain_config.load_arch()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [train_challenger] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("train_challenger")
+
+# ---------------------------------------------------------------------------
+# Defaults (mirror validator constants where applicable)
+# ---------------------------------------------------------------------------
+SEQ_LEN = 2048
+EVAL_ALPHA = 0.001
+EVAL_DELTA = 0.0025  # validator's effect floor in nats/token; see eval/torch_runner.py
+LM_HEAD_CHUNK = 256
+DASHBOARD_URL = os.environ.get(
+    "TEUTONIC_DASHBOARD_URL",
+    "https://us-east-1.hippius.com/teutonic-sn3/dashboard.json",
+)
+HIPPIUS_BASE = "https://s3.hippius.com/teutonic-sn3"
+FINEWEBEDU_MANIFEST_URL = "https://eu-central-1.hippius.com/teutonic-sn3/dataset/finewebedu/manifest.json"
+DEFAULT_DATASETS = [
+    {
+        "name": "automathtext-v2",
+        "manifest_url": "https://eu-central-1.hippius.com/teutonic-sn3/dataset/automathtext-v2-quasar-10b/manifest.json",
+        "weight": 0.3854166667,
+    },
+    {
+        "name": "quasar-sn3",
+        "manifest_url": "https://us-east-1.hippius.com/teutonic-sn3/dataset/quasar-sn3-retok/manifest.json",
+        "weight": 0.3333333333,
+    },
+    {
+        "name": "ultradata-math",
+        "manifest_url": "https://us-east-1.hippius.com/teutonic-sn3/dataset/ultradata-math-quasar-10b/manifest.json",
+        "weight": 0.125,
+    },
+    {
+        "name": "finewebedu",
+        "manifest_url": FINEWEBEDU_MANIFEST_URL,
+        "weight": 0.15625,
+    },
+]
+
+def preload_cuda_runtime() -> None:
+    """Make Python-packaged CUDA runtimes visible to custom model extensions."""
+    candidates = []
+    for site_dir in site.getsitepackages():
+        candidates.extend((Path(site_dir) / "nvidia").glob("cuda_runtime/lib/libcudart.so*"))
+    for cuda_runtime in candidates:
+        try:
+            ctypes.CDLL(str(cuda_runtime), mode=ctypes.RTLD_GLOBAL)
+            log.info("preloaded CUDA runtime: %s", cuda_runtime)
+            return
+        except OSError:
+            continue
+
+
+def add_model_dir_to_pythonpath(model_dir: str | Path) -> None:
+    """Support custom model files that import sibling files as top-level modules."""
+    resolved = str(Path(model_dir).resolve())
+    if resolved not in sys.path:
+        sys.path.insert(0, resolved)
+        log.info("added model dir to python path: %s", resolved)
+
+
+def patch_transformers_masking_utils() -> None:
+    """Bridge Quasar custom code to the installed Transformers mask helper."""
+    try:
+        import transformers.masking_utils as masking_utils
+    except ImportError:
+        return
+
+    create_causal_mask = masking_utils.create_causal_mask
+    if "cache_position" in inspect.signature(create_causal_mask).parameters:
+        return
+
+    def create_causal_mask_compat(*args, cache_position=None, **kwargs):
+        past_key_values = kwargs.get("past_key_values")
+        original_get_mask_sizes = getattr(past_key_values, "get_mask_sizes", None)
+        if cache_position is not None and original_get_mask_sizes is not None:
+            def get_mask_sizes_compat(q_length_or_cache_position, layer_idx):
+                if hasattr(q_length_or_cache_position, "shape"):
+                    return original_get_mask_sizes(q_length_or_cache_position, layer_idx)
+                return original_get_mask_sizes(cache_position, layer_idx)
+
+            past_key_values.get_mask_sizes = get_mask_sizes_compat
+        try:
+            return create_causal_mask(*args, **kwargs)
+        finally:
+            if original_get_mask_sizes is not None:
+                past_key_values.get_mask_sizes = original_get_mask_sizes
+
+    masking_utils.create_causal_mask = create_causal_mask_compat
+    log.info("patched transformers.masking_utils.create_causal_mask compatibility")
+
+
+# ---------------------------------------------------------------------------
+# Shard I/O
+# ---------------------------------------------------------------------------
+def parse_npy_header(raw: bytes) -> tuple[int, dict]:
+    buf = io.BytesIO(raw)
+    if buf.read(6) != b"\x93NUMPY":
+        raise ValueError("not a .npy file")
+    ver = struct.unpack("BB", buf.read(2))
+    hl = struct.unpack("<H" if ver[0] == 1 else "<I",
+                       buf.read(2 if ver[0] == 1 else 4))[0]
+    header = eval(buf.read(hl).decode("latin1").strip())
+    return buf.tell(), header
+
+
+def load_shard(path: Path, seq_len: int = SEQ_LEN) -> tuple[np.ndarray, int]:
+    """Shards are 1D uint32 arrays (concatenated tokens). Reshape into
+    (n_sequences, seq_len) by truncating tail so it divides cleanly.
+    Matches validator's slicing semantics in eval_torch.fetch_sequences.
+    """
+    raw = path.read_bytes()
+    data_offset, header = parse_npy_header(raw)
+    shape = header["shape"]
+    flat = np.frombuffer(raw[data_offset:], dtype="<u4")
+    if len(shape) not in (1, 2):
+        raise ValueError(f"unexpected shard shape {shape}")
+    n_seq = flat.size // seq_len
+    if n_seq <= 0:
+        raise ValueError(f"shard {path} has too few tokens for seq_len={seq_len}")
+    arr = flat[: n_seq * seq_len].reshape(n_seq, seq_len)
+    return arr, seq_len
+
+
+def hippius_root_from_manifest_url(manifest_url: str) -> str:
+    parsed = urlparse(manifest_url)
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if not parts:
+        raise ValueError(f"invalid manifest url: {manifest_url}")
+    return f"{parsed.scheme}://{parsed.netloc}/{parts[0]}"
+
+
+def allocate_weighted_counts(total: int, weights: list[float]) -> list[int]:
+    if not weights:
+        raise ValueError("weights cannot be empty")
+    if total < 0:
+        raise ValueError("total must be non-negative")
+    if abs(sum(weights) - 1.0) > 1e-6:
+        raise ValueError(f"weights must sum to 1.0, got {sum(weights)}")
+    raw = [total * weight for weight in weights]
+    counts = [int(value) for value in raw]
+    remainder = total - sum(counts)
+    if remainder:
+        order = sorted(
+            range(len(weights)),
+            key=lambda idx: raw[idx] - counts[idx],
+            reverse=True,
+        )
+        for idx in order[:remainder]:
+            counts[idx] += 1
+    return counts
+
+
+def fetch_manifest_url(cache_dir: Path, manifest_url: str) -> dict:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = cache_dir / "manifest.json"
+    if not manifest_path.exists():
+        log.info("downloading manifest from %s", manifest_url)
+        subprocess.check_call(["curl", "-fsSL", "-o", str(manifest_path), manifest_url])
+    manifest = json.loads(manifest_path.read_text())
+    manifest["_manifest_url"] = manifest_url
+    manifest["_hippius_root"] = hippius_root_from_manifest_url(manifest_url)
+    return manifest
+
+
+def download_shard(shard_key: str, out: Path, manifest: dict | None = None) -> Path:
+    if out.exists() and out.stat().st_size > 1024:
+        log.info("shard cached: %s (%.1f GB)", out, out.stat().st_size / 1e9)
+        return out
+    if manifest is not None:
+        root = manifest.get("_hippius_root") or hippius_root_from_manifest_url(
+            manifest["_manifest_url"]
+        )
+    else:
+        root = HIPPIUS_BASE
+    url = f"{root}/{shard_key}"
+    log.info("downloading %s -> %s", url, out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.check_call(["curl", "-fsSL", "-o", str(out), url])
+    return out
+
+
+def fetch_manifest(cache: Path) -> dict:
+    return fetch_manifest_url(cache, FINEWEBEDU_MANIFEST_URL)
+
+
+# ---------------------------------------------------------------------------
+# King discovery
+# ---------------------------------------------------------------------------
+def fetch_king() -> dict:
+    import urllib.request
+    log.info("fetching dashboard %s", DASHBOARD_URL)
+    with urllib.request.urlopen(DASHBOARD_URL, timeout=30) as r:
+        d = json.loads(r.read())
+    k = d["king"]
+    repo = k.get("hf_repo") or k.get("model_repo")
+    if not repo:
+        raise KeyError(f"dashboard king missing repo field; keys={sorted(k.keys())}")
+    k["hf_repo"] = repo
+    revision = k.get("king_revision") or k.get("revision")
+    log.info("king: repo=%s revision=%s reign=%d hotkey=%s",
+             repo, (revision or "HEAD")[:12],
+             k.get("reign_number", 0), k.get("hotkey", "?")[:16])
+    return k
+
+
+def sha256_dir(path: Path) -> str:
+    h = hashlib.sha256()
+    for p in sorted(path.glob("*.safetensors")):
+        with open(p, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Paired eval (mirrors eval_torch.compute_paired_losses + bootstrap)
+# ---------------------------------------------------------------------------
+@torch.no_grad()
+def compute_per_seq_loss(model, token_batches, device, chunk=LM_HEAD_CHUNK):
+    """Average per-token cross-entropy per sequence (matches eval_torch)."""
+    input_ids = torch.tensor(token_batches, dtype=torch.long, device=device)
+    # Reset stateful arch (Quasar latent memory) before each batch — see
+    # eval_torch.compute_paired_losses for rationale. No-op for stock HF archs.
+    if hasattr(model, "reset_state"):
+        model.reset_state()
+    out = model.model(input_ids)
+    hidden = out.last_hidden_state
+    lm_head = model.lm_head
+    n_pos = input_ids.size(1) - 1
+    total = torch.zeros(len(token_batches), device=device)
+    for i in range(0, n_pos, chunk):
+        end = min(i + chunk, n_pos)
+        logits = lm_head(hidden[:, i:end, :])
+        labels = input_ids[:, i + 1:end + 1]
+        loss = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)),
+            labels.reshape(-1),
+            reduction="none",
+        )
+        total += loss.reshape(len(token_batches), -1).sum(dim=1)
+        del logits, loss
+    return (total / n_pos).cpu().tolist()
+
+
+def filter_indices_by_vocab(shard: np.ndarray, indices: list[int], vocab_size: int) -> tuple[list[int], int]:
+    """Keep only sequences whose token IDs fit the model vocabulary."""
+    valid = []
+    dropped = 0
+    for idx in indices:
+        tokens = shard[idx]
+        if int(tokens.min()) < 0 or int(tokens.max()) >= vocab_size:
+            dropped += 1
+            continue
+        valid.append(idx)
+    return valid, dropped
+
+
+def paired_eval(king_dir: str, chall_dir: str, shard: np.ndarray,
+                indices: list[int], device: str, batch_size: int = 8,
+                n_bootstrap: int = 10000, alpha: float = EVAL_ALPHA) -> dict:
+    """Mirrors validator's paired bootstrap test on a single GPU.
+
+    Acceptance floor delta = EVAL_DELTA (default 0.0025 nats/token) matches
+    the validator's restored fixed-effect-floor rule.
+    """
+    delta = EVAL_DELTA
+    preload_cuda_runtime()
+    add_model_dir_to_pythonpath(king_dir)
+    add_model_dir_to_pythonpath(chall_dir)
+    patch_transformers_masking_utils()
+    log.info("paired_eval: loading king %s on %s", king_dir, device)
+    king = AutoModelForCausalLM.from_pretrained(
+        king_dir, torch_dtype=torch.bfloat16, device_map={"": device},
+        use_safetensors=True, trust_remote_code=True,
+    )
+    king.eval()
+    log.info("paired_eval: loading challenger %s on %s", chall_dir, device)
+    chall = AutoModelForCausalLM.from_pretrained(
+        chall_dir, torch_dtype=torch.bfloat16, device_map={"": device},
+        use_safetensors=True, trust_remote_code=True,
+    )
+    chall.eval()
+
+    king_vocab_size = getattr(king.config, "vocab_size", None) or king.lm_head.out_features
+    chall_vocab_size = getattr(chall.config, "vocab_size", None) or chall.lm_head.out_features
+    vocab_size = min(int(king_vocab_size), int(chall_vocab_size))
+    requested_eval = len(indices)
+    indices, dropped_for_vocab = filter_indices_by_vocab(shard, indices, vocab_size)
+    if dropped_for_vocab:
+        log.info("dropped %d/%d eval sequences with token ids outside vocab_size=%d",
+                 dropped_for_vocab, requested_eval, vocab_size)
+    if not indices:
+        raise ValueError(f"no eval sequences fit vocab_size={vocab_size}")
+
+    diffs = []
+    king_sum = chall_sum = 0.0
+    n_done = 0
+    t0 = time.time()
+    for i in range(0, len(indices), batch_size):
+        batch_idx = indices[i:i + batch_size]
+        toks = [shard[j].tolist() for j in batch_idx]
+        kl = compute_per_seq_loss(king, toks, device)
+        cl = compute_per_seq_loss(chall, toks, device)
+        for k, c in zip(kl, cl):
+            diffs.append(k - c)
+            king_sum += k
+            chall_sum += c
+            n_done += 1
+        if (i // batch_size) % 5 == 0:
+            mu = float(np.mean(diffs))
+            log.info("eval %d/%d | mu_hat=%.6f | king=%.4f chall=%.4f | %.1fs",
+                     n_done, len(indices), mu,
+                     king_sum / n_done, chall_sum / n_done, time.time() - t0)
+
+    diffs = np.asarray(diffs, dtype=np.float64)
+    mu_hat = float(diffs.mean())
+    boot = np.empty(n_bootstrap)
+    rng = np.random.default_rng(0xB007)
+    for b in range(n_bootstrap):
+        boot[b] = diffs[rng.integers(0, len(diffs), size=len(diffs))].mean()
+    lcb = float(np.quantile(boot, alpha))
+    accepted = lcb > delta
+    res = {
+        "n_eval": n_done,
+        "mu_hat": mu_hat,
+        "lcb": lcb,
+        "delta": delta,
+        "alpha": alpha,
+        "accepted": accepted,
+        "avg_king_loss": king_sum / n_done,
+        "avg_chall_loss": chall_sum / n_done,
+        "n_eval_requested": requested_eval,
+        "n_eval_dropped_vocab": dropped_for_vocab,
+        "elapsed_s": time.time() - t0,
+    }
+    log.info("paired_eval: mu_hat=%.6f lcb=%.6f accepted=%s",
+             mu_hat, lcb, accepted)
+    del king, chall
+    torch.cuda.empty_cache()
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Sample scoring + curriculum (single-GPU; lifted from training_bundle)
+# ---------------------------------------------------------------------------
+def score_and_curate(king_dir: str, shards: list[np.ndarray],
+                     n_score: int, train_per_iter: int, val_size: int,
+                     seed: int, device: str, work: Path) -> tuple[Path, Path]:
+    """Score `n_score` random samples on the king, bucket, write train/val jsonl."""
+    rng = np.random.default_rng(seed)
+    cands = []
+    for s_idx, shard in enumerate(shards):
+        if len(shard) == 0:
+            continue
+        n_take = max(n_score // len(shards), 32)
+        idxs = rng.choice(len(shard), size=min(n_take, len(shard)), replace=False)
+        for j in idxs:
+            cands.append((s_idx, int(j)))
+    rng.shuffle(cands)
+
+    log.info("scoring %d samples with king on %s", len(cands), device)
+    preload_cuda_runtime()
+    add_model_dir_to_pythonpath(king_dir)
+    patch_transformers_masking_utils()
+    model = AutoModelForCausalLM.from_pretrained(
+        king_dir, torch_dtype=torch.bfloat16, device_map={"": device},
+        use_safetensors=True, trust_remote_code=True,
+    )
+    model.eval()
+
+    rows = []
+    BATCH = 8
+    for i in range(0, len(cands), BATCH):
+        chunk = cands[i:i + BATCH]
+        toks = [shards[s][j].tolist() for s, j in chunk]
+        losses = compute_per_seq_loss(model, toks, device)
+        for (s_idx, j), tok, loss in zip(chunk, toks, losses):
+            arr = np.asarray(tok)
+            unique_r = float(len(set(tok)) / len(tok))
+            rep_r = float(np.mean(arr[1:] == arr[:-1])) if len(arr) > 1 else 0.0
+            ngrams = [tuple(tok[k:k + 4]) for k in range(len(tok) - 3)]
+            rep_ng = 1.0 - len(set(ngrams)) / len(ngrams) if ngrams else 0.0
+            rows.append({
+                "shard": s_idx,
+                "idx": j,
+                "loss": float(loss),
+                "unique_r": unique_r,
+                "rep_r": rep_r,
+                "rep_ng4": rep_ng,
+                "tokens": tok,
+            })
+
+    del model
+    torch.cuda.empty_cache()
+
+    losses = np.asarray([r["loss"] for r in rows])
+    p50 = float(np.percentile(losses, 50))
+    p85 = float(np.percentile(losses, 85))
+
+    def bucket(r):
+        if r["rep_r"] > 0.2 or r["rep_ng4"] > 0.5 or r["unique_r"] < 0.05:
+            return "suspicious"
+        if r["loss"] >= p85:
+            return "hard"
+        if r["loss"] >= p50 * 0.8:
+            return "general"
+        return "easy"
+
+    for r in rows:
+        r["bucket"] = bucket(r)
+    counts = {b: sum(1 for r in rows if r["bucket"] == b)
+              for b in ("general", "hard", "easy", "suspicious")}
+    log.info("scoring done: p50=%.3f p85=%.3f buckets=%s", p50, p85, counts)
+
+    clean = [r for r in rows if r["bucket"] != "suspicious"]
+    rng2 = np.random.default_rng(seed + 1)
+    rng2.shuffle(clean)
+    val_rows = clean[:val_size]
+    val_keys = {(r["shard"], r["idx"]) for r in val_rows}
+    pool = [r for r in clean if (r["shard"], r["idx"]) not in val_keys]
+
+    general = [r for r in pool if r["bucket"] == "general"]
+    hard = [r for r in pool if r["bucket"] == "hard"]
+    easy = [r for r in pool if r["bucket"] == "easy"]
+    n_general = int(train_per_iter * 0.6)
+    n_hard = int(train_per_iter * 0.3)
+    n_easy = train_per_iter - n_general - n_hard
+
+    train_rows = []
+    for src, n in ((general, n_general), (hard, n_hard), (easy, n_easy)):
+        if not src:
+            continue
+        if n >= len(src):
+            train_rows.extend(src)
+        else:
+            sel = rng2.choice(len(src), size=n, replace=False)
+            train_rows.extend(src[int(k)] for k in sel)
+    rng2.shuffle(train_rows)
+
+    work.mkdir(parents=True, exist_ok=True)
+    train_p = work / "train.jsonl"
+    val_p = work / "val.jsonl"
+    eval_p = work / "eval_indices.json"
+
+    with open(train_p, "w") as f:
+        for r in train_rows:
+            f.write(json.dumps({"input_ids": r["tokens"]}) + "\n")
+    with open(val_p, "w") as f:
+        for r in val_rows:
+            f.write(json.dumps({"input_ids": r["tokens"]}) + "\n")
+    json.dump({"counts": counts, "p50": p50, "p85": p85,
+               "train": len(train_rows), "val": len(val_rows)},
+              open(work / "scoring.json", "w"), indent=2)
+    log.info("wrote train=%d val=%d -> %s", len(train_rows), len(val_rows), work)
+    return train_p, val_p
+
+
+# ---------------------------------------------------------------------------
+# Multi-GPU LoRA training (delegated to torchrun)
+# ---------------------------------------------------------------------------
+def _has_adapter_weights(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and (path / "adapter_config.json").is_file()
+        and (
+            (path / "adapter_model.safetensors").is_file()
+            or (path / "adapter_model.bin").is_file()
+        )
+    )
+
+
+def _checkpoint_step(path: Path) -> int:
+    try:
+        return int(path.name.rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return -1
+
+
+def _resolve_lora_adapter(out_dir: Path) -> Path:
+    """Prefer the trainer's best checkpoint, then best_adapter, then latest checkpoint."""
+    trainer_states = []
+    if (out_dir / "trainer_state.json").exists():
+        trainer_states.append(out_dir / "trainer_state.json")
+    trainer_states.extend(sorted(out_dir.glob("checkpoint-*/trainer_state.json")))
+
+    for state_path in sorted(trainer_states, key=lambda p: _checkpoint_step(p.parent), reverse=True):
+        try:
+            state = json.loads(state_path.read_text())
+        except Exception as exc:
+            log.warning("could not read trainer state %s: %s", state_path, exc)
+            continue
+        best_checkpoint = state.get("best_model_checkpoint")
+        if best_checkpoint and _has_adapter_weights(Path(best_checkpoint)):
+            return Path(best_checkpoint)
+
+    best_adapter = out_dir / "best_adapter"
+    if _has_adapter_weights(best_adapter):
+        return best_adapter
+    if _has_adapter_weights(out_dir):
+        return out_dir
+
+    for checkpoint in sorted(out_dir.glob("checkpoint-*"), key=_checkpoint_step, reverse=True):
+        if _has_adapter_weights(checkpoint):
+            return checkpoint
+
+    raise RuntimeError(f"no adapter found in {out_dir}")
+
+
+def _free_tcp_port() -> int:
+    """Return a currently free localhost TCP port for torchrun rendezvous."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def run_lora_training(base_model: str, train_p: Path, val_p: Path,
+                      out_dir: Path, n_gpus: int, args: argparse.Namespace,
+                      bundle: Path) -> Path:
+    """Spawn torchrun on the existing training_bundle script."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_seed = getattr(args, "seed", None)
+    if train_seed is None:
+        train_seed = random.SystemRandom().randint(101, 2**32 - 1)
+    cmd = [
+        "torchrun", f"--nproc_per_node={n_gpus}", f"--master_port={_free_tcp_port()}",
+        str(bundle / "train_lora_token_ids.py"),
+        "--base-model", base_model,
+        "--train-data", str(train_p),
+        "--val-data", str(val_p),
+        "--output-dir", str(out_dir),
+        "--seq-len", "2048",
+        "--micro-batch-size", str(args.micro_batch),
+        "--grad-accum", str(args.grad_accum),
+        "--learning-rate", str(args.lr),
+        "--epochs", str(args.epochs),
+        "--warmup-ratio", str(getattr(args, "warmup_ratio", 0.03)),
+        "--weight-decay", str(getattr(args, "weight_decay", 0.01)),
+        "--lora-r", str(args.lora_r),
+        "--lora-alpha", str(args.lora_alpha),
+        "--lora-init", str(getattr(args, "lora_init", True)),
+        "--lora-dropout", str(getattr(args, "lora_dropout", 0.05)),
+        "--adapter-type", str(getattr(args, "adapter_type", "lora")),
+        "--qlora-quant-type", str(getattr(args, "qlora_quant_type", "nf4")),
+        "--unsloth-gradient-checkpointing", str(getattr(args, "unsloth_gradient_checkpointing", "unsloth")),
+        "--unsloth-random-state", str(getattr(args, "unsloth_random_state", 3407)),
+        "--eva-rho", str(getattr(args, "eva_rho", 2.0)),
+        "--eva-tau", str(getattr(args, "eva_tau", 0.99)),
+        "--loftq-bits", str(getattr(args, "loftq_bits", 4)),
+        "--loftq-iter", str(getattr(args, "loftq_iter", 1)),
+        "--lora-ga-direction", str(getattr(args, "lora_ga_direction", "ArB2r")),
+        "--lora-ga-scale", str(getattr(args, "lora_ga_scale", "stable")),
+        "--lora-ga-stable-gamma", str(getattr(args, "lora_ga_stable_gamma", 16)),
+        "--adalora-target-r", str(getattr(args, "adalora_target_r", 8)),
+        "--adalora-init-r", str(getattr(args, "adalora_init_r", 12)),
+        "--adalora-tinit", str(getattr(args, "adalora_tinit", 0)),
+        "--adalora-tfinal", str(getattr(args, "adalora_tfinal", 0)),
+        "--adalora-delta-t", str(getattr(args, "adalora_delta_t", 1)),
+        "--adalora-beta1", str(getattr(args, "adalora_beta1", 0.85)),
+        "--adalora-beta2", str(getattr(args, "adalora_beta2", 0.85)),
+        "--adalora-orth-reg-weight", str(getattr(args, "adalora_orth_reg_weight", 0.5)),
+        "--vera-projection-prng-key", str(getattr(args, "vera_projection_prng_key", 0)),
+        "--vera-d-initial", str(getattr(args, "vera_d_initial", 0.1)),
+        "--loha-module-dropout", str(getattr(args, "loha_module_dropout", 0.0)),
+        "--lokr-module-dropout", str(getattr(args, "lokr_module_dropout", 0.0)),
+        "--lokr-decompose-factor", str(getattr(args, "lokr_decompose_factor", -1)),
+        "--eval-steps", str(getattr(args, "eval_steps", 50)),
+        "--save-steps", str(getattr(args, "save_steps", getattr(args, "eval_steps", 50))),
+        "--save-total-limit", str(getattr(args, "save_total_limit", 0)),
+        "--seed", str(train_seed),
+    ]
+    lora_target_modules = getattr(args, "lora_target_modules", "")
+    if lora_target_modules:
+        cmd.extend(["--lora-target-modules", str(lora_target_modules)])
+    if getattr(args, "use_dora", False):
+        cmd.append("--use-dora")
+    if getattr(args, "use_rslora", False):
+        cmd.append("--use-rslora")
+    if getattr(args, "use_qlora", False):
+        cmd.append("--use-qlora")
+    if getattr(args, "use_unsloth", False):
+        cmd.append("--use-unsloth")
+    if getattr(args, "use_delta_lora", False):
+        cmd.append("--use-delta-lora")
+    if getattr(args, "use_pissa", False):
+        cmd.append("--use-pissa")
+    if getattr(args, "use_corda", False):
+        cmd.append("--use-corda")
+    if getattr(args, "use_eva", False):
+        cmd.append("--use-eva")
+    if getattr(args, "eva_whiten", False):
+        cmd.append("--eva-whiten")
+    if getattr(args, "use_loftq", False):
+        cmd.append("--use-loftq")
+    if getattr(args, "use_lora_ga", False):
+        cmd.append("--use-lora-ga")
+    if not getattr(args, "vera_save_projection", True):
+        cmd.append("--no-vera-save-projection")
+    if getattr(args, "lokr_decompose_both", False):
+        cmd.append("--lokr-decompose-both")
+    if getattr(args, "use_loraplus", False):
+        cmd.extend(["--use-loraplus", "--loraplus-lr-ratio", str(getattr(args, "loraplus_lr_ratio", 16.0))])
+    log.info("training: %s", " ".join(cmd))
+    t0 = time.time()
+    try:
+        subprocess.check_call(cmd)
+        log.info("training done in %.1fs", time.time() - t0)
+    except subprocess.CalledProcessError as exc:
+        try:
+            adapter = _resolve_lora_adapter(out_dir)
+        except RuntimeError:
+            raise exc
+        else:
+            log.warning(
+                "training command failed, but found adapter checkpoint to continue: %s",
+                adapter,
+            )
+            return adapter
+    return _resolve_lora_adapter(out_dir)
+
+
+def _has_model_weights(path: Path) -> bool:
+    return path.is_dir() and (
+        (path / "model.safetensors").is_file()
+        or (path / "model.safetensors.index.json").is_file()
+    )
+
+
+def _resolve_full_checkpoint(out_dir: Path) -> Path:
+    best = out_dir / "best_model"
+    if _has_model_weights(best):
+        return best
+    for checkpoint in sorted(out_dir.glob("checkpoint-*"), key=_checkpoint_step, reverse=True):
+        if _has_model_weights(checkpoint):
+            return checkpoint
+    raise RuntimeError(f"no full model checkpoint found in {out_dir}")
+
+
+def run_full_training(
+    base_model: str,
+    train_p: Path,
+    val_p: Path,
+    out_dir: Path,
+    n_gpus: int,
+    args: argparse.Namespace,
+    bundle: Path,
+) -> Path:
+    """Spawn torchrun for full-parameter fine-tuning."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_seed = getattr(args, "seed", None)
+    if train_seed is None:
+        train_seed = random.SystemRandom().randint(101, 2**32 - 1)
+    cmd = [
+        "torchrun",
+        f"--nproc_per_node={n_gpus}",
+        f"--master_port={_free_tcp_port()}",
+        str(bundle / "train_full_token_ids.py"),
+        "--base-model",
+        base_model,
+        "--train-data",
+        str(train_p),
+        "--val-data",
+        str(val_p),
+        "--output-dir",
+        str(out_dir),
+        "--seq-len",
+        "2048",
+        "--micro-batch-size",
+        str(args.micro_batch),
+        "--grad-accum",
+        str(args.grad_accum),
+        "--learning-rate",
+        str(args.lr),
+        "--epochs",
+        str(args.epochs),
+        "--warmup-ratio",
+        str(getattr(args, "warmup_ratio", 0.03)),
+        "--weight-decay",
+        str(getattr(args, "weight_decay", 0.01)),
+        "--max-grad-norm",
+        str(getattr(args, "max_grad_norm", 1.0)),
+        "--eval-steps",
+        str(getattr(args, "eval_steps", 200)),
+        "--save-steps",
+        str(getattr(args, "save_steps", getattr(args, "eval_steps", 200))),
+        "--save-total-limit",
+        str(getattr(args, "save_total_limit", 2)),
+        "--seed",
+        str(train_seed),
+        "--fsdp-wrap-class",
+        str(getattr(args, "fsdp_wrap_class", "QuasarDecoderLayer")),
+    ]
+    if getattr(args, "use_fsdp", False) or n_gpus > 1:
+        cmd.append("--use-fsdp")
+    log.info("full training: %s", " ".join(cmd))
+    t0 = time.time()
+    subprocess.check_call(cmd)
+    log.info("full training done in %.1fs", time.time() - t0)
+    return _resolve_full_checkpoint(out_dir)
+
+
+def merge_lora(base_model: str, adapter: Path, out: Path) -> Path:
+    log.info("merging LoRA %s into %s -> %s", adapter, base_model, out)
+    from peft import PeftModel
+
+    preload_cuda_runtime()
+    add_model_dir_to_pythonpath(base_model)
+    patch_transformers_masking_utils()
+    base = AutoModelForCausalLM.from_pretrained(
+        base_model,
+        torch_dtype=torch.bfloat16,
+        use_safetensors=True,
+        trust_remote_code=True,
+    )
+    merged = PeftModel.from_pretrained(base, str(adapter)).merge_and_unload()
+    out.mkdir(parents=True, exist_ok=True)
+    merged.save_pretrained(str(out), safe_serialization=True)
+    try:
+        tok = AutoTokenizer.from_pretrained(
+            base_model,
+            use_fast=True,
+            trust_remote_code=True,
+        )
+        tok.save_pretrained(str(out))
+    except Exception as exc:
+        log.warning("tokenizer save skipped: %s", exc)
+    # Copy config/code/tokenizer assets for parity with king.
+    for pattern in ("config.json", "generation_config.json", "*.py", "tokenizer*", "special_tokens*", "*.model"):
+        src_root = Path(base_model) if Path(base_model).exists() else Path(snapshot_download(base_model, allow_patterns=[pattern]))
+        for src in src_root.glob(pattern):
+            if src.is_file():
+                shutil.copy(src, out / src.name)
+    del base, merged
+    torch.cuda.empty_cache()
+    log.info("merged model saved to %s", out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work", default="/root/teutonic-mining/work",
+                    help="Working dir on this box")
+    ap.add_argument("--bundle", default="/root/teutonic-mining/bundle",
+                    help="Path to training_bundle directory")
+    ap.add_argument("--n-shards", type=int, default=2,
+                    help="Number of dataset shards to download for training")
+    ap.add_argument("--shard-start", type=int, default=0,
+                    help="Index of first shard to use (other than eval shard)")
+    ap.add_argument("--eval-shard", type=int, default=10,
+                    help="Held-out shard index for offline paired eval")
+    ap.add_argument("--n-eval", type=int, default=2000,
+                    help="Sequences for offline paired eval (validator uses 20k)")
+    ap.add_argument("--n-score", type=int, default=4000)
+    ap.add_argument("--train-per-iter", type=int, default=4000)
+    ap.add_argument("--val-size", type=int, default=400)
+    ap.add_argument("--max-iters", type=int, default=3,
+                    help="Retry training with new seed if first attempt insufficient")
+    ap.add_argument("--target-mu", type=float, default=0.05,
+                    help="Stop training as soon as offline mu_hat exceeds this")
+    ap.add_argument("--micro-batch", type=int, default=2)
+    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--epochs", type=float, default=1.0)
+    ap.add_argument("--lora-r", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--seed", type=int, default=None,
+                    help="Random seed; omitted means choose a new seed greater than 100")
+    ap.add_argument("--n-gpus", type=int, default=8)
+    ap.add_argument("--upload-repo", default="",
+                    help="If set + accepted, push merged model to this HF repo. "
+                         "Must contain the first 8 ss58 chars of your coldkey "
+                         "(case-insensitive substring) or the validator will "
+                         "reject the eval with `coldkey_required`. See "
+                         "submit_challenger.py for the gate that enforces this.")
+    ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN", ""))
+    ap.add_argument("--report-out", default="",
+                    help="Write a final JSON verdict to this path")
+    args = ap.parse_args()
+    if args.seed is None:
+        args.seed = random.SystemRandom().randint(101, 2**32 - 1)
+        log.info("no --seed provided; generated training seed=%d", args.seed)
+
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    cache = work / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+
+    # 1. king
+    king = fetch_king()
+    king_dir = work / "king"
+    if king_dir.exists():
+        shutil.rmtree(king_dir)
+    log.info("downloading king to %s", king_dir)
+    snapshot_download(king["hf_repo"], local_dir=str(king_dir),
+                      revision=king.get("king_revision") or None,
+                      token=args.hf_token or None, max_workers=16)
+    king_hash = sha256_dir(king_dir)
+    log.info("king sha256[:16]=%s", king_hash[:16])
+
+    # 2. dataset shards
+    manifest = fetch_manifest(cache)
+    train_shard_idxs = list(range(args.shard_start, args.shard_start + args.n_shards))
+    if args.eval_shard in train_shard_idxs:
+        raise ValueError("eval_shard cannot overlap training shards")
+    shards = []
+    for idx in train_shard_idxs:
+        key = manifest["shards"][idx]["key"]
+        path = cache / Path(key).name
+        download_shard(key, path)
+        arr, _ = load_shard(path)
+        log.info("loaded shard %d: %d sequences", idx, len(arr))
+        shards.append(arr)
+
+    eval_key = manifest["shards"][args.eval_shard]["key"]
+    eval_path = cache / Path(eval_key).name
+    download_shard(eval_key, eval_path)
+    eval_arr, _ = load_shard(eval_path)
+    rng_eval = np.random.default_rng(0xE1A)
+    eval_indices = rng_eval.choice(
+        len(eval_arr), size=min(args.n_eval, len(eval_arr)), replace=False,
+    ).tolist()
+    log.info("held-out eval shard %d: %d sequences (sampling %d)",
+             args.eval_shard, len(eval_arr), len(eval_indices))
+
+    best = None
+    history = []
+    for it in range(args.max_iters):
+        log.info("=" * 60)
+        log.info("=== iteration %d/%d ===", it + 1, args.max_iters)
+        log.info("=" * 60)
+        seed = args.seed + 1000 * it
+
+        # 3+4. score+curate
+        iter_work = work / f"iter_{it:02d}"
+        iter_work.mkdir(exist_ok=True)
+        train_p, val_p = score_and_curate(
+            str(king_dir), shards, args.n_score,
+            args.train_per_iter, args.val_size, seed, "cuda:0", iter_work,
+        )
+
+        # 5. LoRA train
+        out_dir = iter_work / "lora_out"
+        adapter = run_lora_training(
+            str(king_dir), train_p, val_p, out_dir, args.n_gpus, args,
+            Path(args.bundle),
+        )
+
+        # 6. merge
+        merged_dir = iter_work / "merged"
+        merge_lora(str(king_dir), adapter, merged_dir)
+
+        # 7. paired eval
+        verdict = paired_eval(
+            str(king_dir), str(merged_dir), eval_arr, eval_indices, "cuda:0",
+        )
+        verdict["iter"] = it
+        verdict["seed"] = seed
+        history.append(verdict)
+        json.dump(verdict, open(iter_work / "verdict.json", "w"), indent=2)
+
+        if best is None or verdict["mu_hat"] > best["mu_hat"]:
+            best = {**verdict, "iter_dir": str(iter_work),
+                    "merged_dir": str(merged_dir)}
+        if verdict["mu_hat"] >= args.target_mu and verdict["accepted"]:
+            log.info("target reached at iter %d", it)
+            break
+
+    final = {
+        "king_repo": king["hf_repo"],
+        "king_revision": king.get("king_revision"),
+        "king_hash": king_hash,
+        "best": best,
+        "history": history,
+        "ts": time.time(),
+    }
+    if args.report_out:
+        Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(final, open(args.report_out, "w"), indent=2)
+        log.info("wrote verdict to %s", args.report_out)
+
+    # 8. optional upload
+    if args.upload_repo and best and best["accepted"]:
+        log.info("uploading %s -> %s", best["merged_dir"], args.upload_repo)
+        api = HfApi(token=args.hf_token)
+        api.create_repo(args.upload_repo, exist_ok=True, private=False)
+        api.upload_folder(
+            folder_path=best["merged_dir"],
+            repo_id=args.upload_repo,
+            commit_message=f"Teutonic challenger (mu_hat={best['mu_hat']:.6f})",
+            allow_patterns=["*.safetensors", "config.json", "tokenizer*",
+                            "special_tokens*", "generation_config.json"],
+        )
+        info = api.repo_info(args.upload_repo)
+        final["uploaded_repo"] = args.upload_repo
+        final["uploaded_revision"] = info.sha
+        final["challenger_hash"] = sha256_dir(Path(best["merged_dir"]))
+        if args.report_out:
+            json.dump(final, open(args.report_out, "w"), indent=2)
+        log.info("uploaded -> %s @ %s", args.upload_repo, info.sha[:12])
+    elif args.upload_repo:
+        log.warning("not uploading: best=%s", best)
+
+    log.info("DONE — best mu_hat=%.6f accepted=%s",
+             best["mu_hat"] if best else float("nan"),
+             best["accepted"] if best else False)
+
+
+if __name__ == "__main__":
+    main()
